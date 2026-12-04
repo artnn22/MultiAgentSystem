@@ -1,0 +1,7 @@
+scenario,queue_mode,arrived,delivered,on_time,on_time_fraction,total_tardiness,wait_by_courier,max_wait,delivery_ticks,swap_messages,swaps,overlaps
+lab3-accept,fifo,3,3,2,0.6667,2,0/1/2,2,4/6/8,0,0,0
+lab3-accept,negotiate,3,3,3,1.0,0,0/3/0,3,4/8/6,3,1,0
+lab3-refuse,fifo,3,3,2,0.6667,2,0/1/2,2,4/6/8,0,0,0
+lab3-refuse,negotiate,3,3,2,0.6667,2,0/1/2,2,4/6/8,2,0,0
+lab3-unneeded,fifo,3,3,3,1.0,0,0/1/2,2,4/6/8,0,0,0
+lab3-unneeded,negotiate,3,3,3,1.0,0,0/1/2,2,4/6/8,0,0,0

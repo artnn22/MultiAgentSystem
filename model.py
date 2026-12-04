@@ -10,6 +10,8 @@ DISPATCHER = "Диспетчер"
 PICKUP = "Пункт выдачи"
 LAST_TICK = 100
 MODES = {"dispatch": "Диспетчеризация", "auction": "Обратный аукцион"}
+QUEUE_MODES = {"fifo": "FIFO", "negotiate": "Переговоры"}
+SWAP_MESSAGES = frozenset({"SWAP_OFFER", "SWAP_ACCEPT", "SWAP_REFUSE", "SWAP_CONFIRM"})
 
 
 def distance(first: Point, second: Point) -> int:
@@ -252,8 +254,12 @@ class Booking:
     end: int
 
 
+def waiting_key(request):
+    return request.tick, request.courier_id
+
+
 def fifo(requests):
-    return min(requests, key=lambda item: (item.tick, item.courier_id), default=None)
+    return min(requests, key=waiting_key, default=None)
 
 
 @dataclass
@@ -261,6 +267,7 @@ class Pickup:
     restaurant: Restaurant
     waiting: list[LoadingRequest] = field(default_factory=list)
     current: Booking | None = None
+    next_after_swap: LoadingRequest | None = None
 
     def release(self, tick):
         booking = self.current
@@ -279,9 +286,13 @@ class Pickup:
 
 
 class Simulation:
-    def __init__(self, scenario, choose_courier=nearest_ready, choose_loading=fifo, *, mode="dispatch"):
+    def __init__(self, scenario, choose_courier=nearest_ready, choose_loading=fifo,
+                 *, mode="dispatch", queue_mode="fifo"):
         if mode not in MODES:
             raise ValueError(f"Неизвестный режим: {mode}")
+        if queue_mode not in QUEUE_MODES:
+            raise ValueError(f"Неизвестная политика очереди: {queue_mode}")
+        self.queue_mode = queue_mode
         self.mode = mode
         self.rounds: list[AuctionRound] = []
         self.activity: list[Message] = []
@@ -427,6 +438,45 @@ class Simulation:
         if not bids:
             self.failed_round_states[order.id] = candidates
 
+    def negotiate_loading(self, pickup):
+        if pickup.next_after_swap is not None:
+            request = pickup.next_after_swap
+            pickup.next_after_swap = None
+            return request
+        if len(pickup.waiting) < 2:
+            return fifo(pickup.waiting)
+
+        first, second, *_ = sorted(pickup.waiting, key=waiting_key)
+        donor = self.couriers[first.courier_id]
+        urgent = self.couriers[second.courier_id]
+        restaurant = pickup.restaurant
+        duration = restaurant.loading_ticks
+        urgent_path = self.scenario.path(restaurant.position, urgent.order.destination)
+        urgent_early = self.tick + duration + len(urgent_path)
+        urgent_fifo = urgent_early + duration
+        if not urgent_early <= urgent.order.deadline < urgent_fifo:
+            return first
+
+        self.send(urgent.name, donor.name, "SWAP_OFFER", second.order_id,
+                  f"Прошу уступить место в «{restaurant.name}». "
+                  f"Доставка: по FIFO {urgent_fifo}, при обмене {urgent_early}, "
+                  f"срок {urgent.order.deadline}.")
+        donor_path = self.scenario.path(restaurant.position, donor.order.destination)
+        donor_later = self.tick + 2 * duration + len(donor_path)
+        consent = donor_later <= donor.order.deadline
+        self.send(donor.name, urgent.name, "SWAP_ACCEPT" if consent else "SWAP_REFUSE",
+                  second.order_id,
+                  f"Заказ №{first.order_id}: после уступки доставка на такте "
+                  f"{donor_later}, срок {donor.order.deadline}.")
+        if not consent:
+            return first
+
+        pickup.next_after_swap = first
+        self.send(restaurant.name, urgent.name, "SWAP_CONFIRM", second.order_id,
+                  f"Обмен подтверждён. {urgent.name} получает окно сейчас, "
+                  f"{donor.name} — следующим.")
+        return second
+
     def step(self):
         if self.finished:
             return
@@ -488,7 +538,12 @@ class Simulation:
                 courier.state = "Ждёт загрузку"
                 courier.last_decision = reason
         for pickup in self.pickups.values():
-            booking = pickup.grant(self.tick, self.choose_loading)
+            if self.queue_mode == "negotiate" and pickup.current is None and pickup.waiting:
+                # The restaurant is the only agent that books its window.
+                request = self.negotiate_loading(pickup)
+                booking = pickup.grant(self.tick, lambda _: request)
+            else:
+                booking = pickup.grant(self.tick, self.choose_loading)
             if booking:
                 courier = self.couriers[booking.request.courier_id]
                 reason = f"Окно предоставлено на такты [{booking.start}, {booking.end})."

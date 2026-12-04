@@ -3,7 +3,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from experiments import SCENARIOS, metrics, run
-from model import MODES, Scenario, Simulation
+from model import MODES, QUEUE_MODES, Scenario, Simulation
 
 COURIER_COLORS = ("#216ac4", "#a34717", "#187955")
 
@@ -53,7 +53,14 @@ class CourierApp:
                                        state="readonly", width=20)
         self.mode_choice.current(0)
         self.mode_choice.pack(side="left")
-        for choice in (self.scenario_choice, self.mode_choice):
+        queue_config = ttk.Frame(panel)
+        queue_config.pack(fill="x", pady=(0, 10), before=self.window_status)
+        ttk.Label(queue_config, text="Порядок выдачи").pack(side="left", padx=(0, 8))
+        self.queue_choice = ttk.Combobox(queue_config, values=list(QUEUE_MODES.values()),
+                                        state="readonly", width=18)
+        self.queue_choice.pack(side="left")
+        self.queue_choice.current(0)
+        for choice in (self.scenario_choice, self.mode_choice, self.queue_choice):
             choice.bind("<<ComboboxSelected>>", lambda _: self.reset())
         self.summary = ttk.Label(panel, wraplength=420)
         self.summary.pack(anchor="w", pady=(0, 8))
@@ -84,7 +91,8 @@ class CourierApp:
         self.pause()
         name = tuple(SCENARIOS)[self.scenario_choice.current()]
         mode = tuple(MODES)[self.mode_choice.current()]
-        self.sim = Simulation(Scenario.load(SCENARIOS[name][1]), mode=mode)
+        queue_mode = tuple(QUEUE_MODES)[self.queue_choice.current()]
+        self.sim = Simulation(Scenario.load(SCENARIOS[name][1]), mode=mode, queue_mode=queue_mode)
         self.logged = 0
         self.logged_activity = 0
         self.logged_tick = -1
@@ -307,9 +315,11 @@ def main():
     parser.add_argument("--trace", action="store_true", help="вывести трассу в терминал")
     parser.add_argument("--scenario", choices=SCENARIOS, default="regular")
     parser.add_argument("--mode", choices=MODES, default="dispatch")
+    parser.add_argument("--queue", choices=QUEUE_MODES, default="fifo")
     args = parser.parse_args()
     if args.trace:
-        sim = run(Simulation(Scenario.load(SCENARIOS[args.scenario][1]), mode=args.mode))
+        sim = run(Simulation(Scenario.load(SCENARIOS[args.scenario][1]),
+                             mode=args.mode, queue_mode=args.queue))
         for message in sorted(sim.messages + sim.activity, key=lambda event: event.tick):
             print(format_message(message))
         print(metrics(sim))
@@ -318,6 +328,7 @@ def main():
     app = CourierApp(root)
     app.scenario_choice.current(tuple(SCENARIOS).index(args.scenario))
     app.mode_choice.current(tuple(MODES).index(args.mode))
+    app.queue_choice.current(tuple(QUEUE_MODES).index(args.queue))
     app.reset()
     root.mainloop()
 
