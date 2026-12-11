@@ -11,6 +11,8 @@ PICKUP = "Пункт выдачи"
 LAST_TICK = 100
 MODES = {"dispatch": "Диспетчеризация", "auction": "Обратный аукцион"}
 QUEUE_MODES = {"fifo": "FIFO", "negotiate": "Переговоры"}
+PROTECTION_MODES = {"off": "Без защиты", "on": "С защитой"}
+PROGRESS_TIMEOUT = 2
 SWAP_MESSAGES = frozenset({"SWAP_OFFER", "SWAP_ACCEPT", "SWAP_REFUSE", "SWAP_CONFIRM"})
 
 
@@ -58,6 +60,14 @@ class CourierProfile:
 
 
 @dataclass(frozen=True)
+class Fault:
+    kind: str
+    tick: int
+    target: int | str
+    restore_tick: int | None = None
+
+
+@dataclass(frozen=True)
 class Scenario:
     size: int
     restaurants: tuple[Restaurant, ...]
@@ -65,6 +75,7 @@ class Scenario:
     orders: tuple[Order, ...]
     horizon: int
     streets: frozenset[Point] | None = None
+    fault: Fault | None = None
 
     def path(self, start, goal):
         if self.streets is None:
@@ -109,7 +120,22 @@ class Scenario:
                 raise ValueError("Карта должна содержать квадрат из улиц (.) и зданий (#).")
             streets = frozenset((x, y) for y, row in enumerate(rows)
                                 for x, tile in enumerate(row) if tile == ".")
-        scenario = cls(size, restaurants, couriers, orders, data.get("horizon", LAST_TICK), streets)
+        horizon = data.get("horizon", LAST_TICK)
+        fault = Fault(**data["fault"]) if "fault" in data else None
+        if fault is not None:
+            if not 0 <= fault.tick <= horizon:
+                raise ValueError("Такт сбоя должен находиться в горизонте прогона.")
+            if fault.kind == "courier":
+                valid = (isinstance(fault.target, int) and 1 <= fault.target <= len(couriers)
+                         and fault.restore_tick is None)
+            elif fault.kind == "window":
+                valid = (fault.target in {r.id for r in restaurants} and
+                         fault.restore_tick is not None and fault.tick < fault.restore_tick <= horizon)
+            else:
+                valid = False
+            if not valid:
+                raise ValueError("Недопустимый сценарий сбоя.")
+        scenario = cls(size, restaurants, couriers, orders, horizon, streets, fault)
         if streets is not None:
             points = [r.position for r in restaurants] + [c.position for c in couriers]
             points.extend(o.destination for o in orders)
@@ -167,12 +193,16 @@ class Courier:
     earnings: int = 0
     last_offer: str = ""
     last_decision: str = "Ожидает запрос диспетчера."
+    offline: bool = False
+    last_progress_tick: int = -1
 
     @property
     def name(self) -> str:
         return f"Курьер №{self.id}"
 
     def estimate(self, order, tick, restaurant, path, position=None):
+        if self.offline:
+            return None, "Курьер недоступен."
         if self.order is not None:
             return None, f"Занят заказом №{self.order.id}."
         to_pickup = len(path(self.position if position is None else position, restaurant.position))
@@ -287,13 +317,18 @@ class Pickup:
 
 class Simulation:
     def __init__(self, scenario, choose_courier=nearest_ready, choose_loading=fifo,
-                 *, mode="dispatch", queue_mode="fifo"):
+                 *, mode="dispatch", queue_mode="fifo", protected=False):
         if mode not in MODES:
             raise ValueError(f"Неизвестный режим: {mode}")
         if queue_mode not in QUEUE_MODES:
             raise ValueError(f"Неизвестная политика очереди: {queue_mode}")
         self.queue_mode = queue_mode
         self.mode = mode
+        self.protected = protected
+        self.cargo: dict[int, int] = {}
+        self.needs_recovery: set[int] = set()
+        self.fault_order_id: int | None = None
+        self.closed_windows: set[str] = set()
         self.rounds: list[AuctionRound] = []
         self.activity: list[Message] = []
         self.failed_round_states: dict[int, tuple] = {}
@@ -352,6 +387,7 @@ class Simulation:
             reason += f" Выплата при доставке: {agreed}."
         self.send(DISPATCHER, courier.name, kind, order.id, reason)
         courier.assign(order, self.pickups[order.restaurant_id].restaurant.position, self.scenario.path)
+        courier.last_progress_tick = self.tick
         self.dispatcher.winners[order.id] = courier_id
         courier.last_decision = f"Принял заказ №{order.id}. {reason}"
         self.dispatcher.assigned[order.id] = courier.id
@@ -363,7 +399,8 @@ class Simulation:
     def close_auctions(self):
         for auction in self.rounds:
             available = [bid for bid in auction.bids
-                         if self.couriers[bid.estimate.courier_id].order is None]
+                         if self.couriers[bid.estimate.courier_id].order is None
+                         and not self.couriers[bid.estimate.courier_id].offline]
             winner = min(available, key=lambda bid: (bid.twice_price, bid.estimate.courier_id),
                          default=None)
             for bid in auction.bids:
@@ -477,15 +514,101 @@ class Simulation:
                   f"{donor.name} — следующим.")
         return second
 
+    def apply_fault(self):
+        fault = self.scenario.fault
+        if fault is None:
+            return
+        if fault.kind == "courier":
+            courier = self.couriers[fault.target]
+            if self.tick == fault.tick:
+                courier.offline = True
+                self.fault_order_id = courier.order.id if courier.order else None
+                self.send("Среда", courier.name, "FAULT", self.fault_order_id,
+                          "Курьер отключился.")
+            if (self.protected and courier.offline and courier.order is not None
+                    and courier.order.id not in self.needs_recovery
+                    and self.tick - courier.last_progress_tick >= PROGRESS_TIMEOUT):
+                self.recover_offline_assignment(courier)
+            return
+        if self.tick == fault.tick:
+            pickup = self.pickups[fault.target]
+            self.closed_windows.add(fault.target)
+            self.fault_order_id = pickup.current.request.order_id if pickup.current else None
+            self.send("Среда", pickup.restaurant.name, "FAULT", self.fault_order_id,
+                      "Окно выдачи недоступно.")
+        if self.tick == fault.restore_tick:
+            self.closed_windows.remove(fault.target)
+            self.send("Среда", self.pickups[fault.target].restaurant.name, "WINDOW_RESTORED",
+                      self.fault_order_id, "Окно снова доступно.")
+
+    def recover_offline_assignment(self, courier):
+        order = courier.order
+        self.send(DISPATCHER, courier.name, "FAULT_DETECTED", order.id,
+                  "Два такта без прогресса у недоступного курьера.")
+        if order.id in self.cargo:
+            self.needs_recovery.add(order.id)
+            courier.state = "Требуется восстановление"
+            self.send(DISPATCHER, courier.name, "RECOVERY_REQUIRED", order.id,
+                      f"Груз остаётся у курьера №{self.cargo[order.id]}. Нужна передача груза.")
+            return
+
+        pickup = self.pickups[order.restaurant_id]
+        pickup.waiting[:] = [request for request in pickup.waiting if request.order_id != order.id]
+        if pickup.current and pickup.current.request.order_id == order.id:
+            pickup.current = None
+        if pickup.next_after_swap and pickup.next_after_swap.order_id == order.id:
+            pickup.next_after_swap = None
+        del self.dispatcher.assigned[order.id]
+        self.dispatcher.pending.append(order)
+        self.dispatcher.pending.sort(key=lambda item: (item.arrival, item.id))
+        courier.order = None
+        courier.path.clear()
+        courier.state = "Недоступен"
+        self.send(DISPATCHER, courier.name, "ASSIGN_REVOKED", order.id,
+                  "Груз в ресторане. Назначение отозвано, заказ возвращён в очередь.")
+
+    def complete_pickup(self, pickup):
+        booking = pickup.current
+        if booking is None or self.tick < booking.end:
+            return
+        request = booking.request
+        courier = self.couriers[request.courier_id]
+        closed = pickup.restaurant.id in self.closed_windows
+        if self.protected and (closed or courier.offline):
+            if closed and self.tick == booking.end:
+                self.send(pickup.restaurant.name, courier.name, "FAULT_DETECTED", request.order_id,
+                          "Выдача не подтверждена. Бронь удерживается до восстановления окна.")
+            return
+        pickup.release(self.tick)
+        if closed or courier.offline:
+            self.send("Среда", pickup.restaurant.name, "HANDOFF_LOST", request.order_id,
+                      "Подтверждение пропущено. Груз остался в ресторане, бронь освобождена.")
+            return
+        if self.dispatcher.assigned.get(request.order_id) != courier.id or request.order_id in self.cargo:
+            self.send(pickup.restaurant.name, courier.name, "HANDOFF_REJECTED", request.order_id,
+                      "Нет действующего назначения или груз уже выдан.")
+            return
+        self.cargo[request.order_id] = courier.id
+        courier.last_progress_tick = self.tick
+        reason = "Загрузка завершена. Выезжаю к получателю."
+        self.send(pickup.restaurant.name, courier.name, "LOAD_DONE", request.order_id, reason)
+        courier.state = "Везёт заказ"
+        courier.path = self.scenario.path(courier.position, courier.order.destination)
+        courier.last_decision = reason
+
     def step(self):
         if self.finished:
             return
         self.tick += 1
+        self.apply_fault()
         # Apply movement chosen at the preceding boundary before new decisions.
         for courier in self.couriers.values():
+            if courier.offline:
+                continue
             previous = courier.position
             courier.move()
             if courier.position != previous:
+                courier.last_progress_tick = self.tick
                 self.record_activity(courier, "MOVE", f"{previous} → {courier.position}")
             if courier.reposition_target and not courier.path:
                 courier.state = "Свободен"
@@ -493,21 +616,17 @@ class Simulation:
                 courier.reposition_target = None
                 self.record_activity(courier, "REPOSITION_DONE", courier.last_decision)
         for pickup in self.pickups.values():
-            released = pickup.release(self.tick)
-            if released:
-                courier = self.couriers[released.request.courier_id]
-                reason = "Загрузка завершена. Выезжаю к получателю."
-                self.send(pickup.restaurant.name, courier.name, "LOAD_DONE", courier.order.id, reason)
-                courier.state = "Везёт заказ"
-                courier.path = self.scenario.path(courier.position, courier.order.destination)
-                courier.last_decision = reason
+            self.complete_pickup(pickup)
         for courier in self.couriers.values():
-            if courier.state == "Везёт заказ" and not courier.path:
+            if not courier.offline and courier.state == "Везёт заказ" and not courier.path:
                 order = courier.order
+                if self.cargo.get(order.id) != courier.id:
+                    continue
                 late = max(0, self.tick - order.deadline)
                 reason = f"Доставлен на такте {self.tick}. Просрочка: {late}."
                 self.send(courier.name, DISPATCHER, "DELIVERED", order.id, reason)
                 self.dispatcher.finish(order.id, courier.id, self.tick)
+                del self.cargo[order.id]
                 courier.delivered_count += 1
                 courier.earnings += self.dispatcher.agreed_payments.get(order.id, 0)
                 courier.order = None
@@ -530,7 +649,7 @@ class Simulation:
             self.assign_orders()
             self.start_repositioning()
         for courier in self.couriers.values():
-            if courier.state == "Едет за заказом" and not courier.path:
+            if not courier.offline and courier.state == "Едет за заказом" and not courier.path:
                 reason = f"Прибыл к пункту выдачи на такте {self.tick}. Запросил загрузку."
                 pickup = self.pickups[courier.order.restaurant_id]
                 self.send(courier.name, pickup.restaurant.name, "LOAD_REQUEST", courier.order.id, reason)
@@ -538,6 +657,8 @@ class Simulation:
                 courier.state = "Ждёт загрузку"
                 courier.last_decision = reason
         for pickup in self.pickups.values():
+            if pickup.restaurant.id in self.closed_windows:
+                continue
             if self.queue_mode == "negotiate" and pickup.current is None and pickup.waiting:
                 # The restaurant is the only agent that books its window.
                 request = self.negotiate_loading(pickup)
@@ -546,6 +667,7 @@ class Simulation:
                 booking = pickup.grant(self.tick, self.choose_loading)
             if booking:
                 courier = self.couriers[booking.request.courier_id]
+                courier.last_progress_tick = self.tick
                 reason = f"Окно предоставлено на такты [{booking.start}, {booking.end})."
                 self.send(pickup.restaurant.name, courier.name, "LOAD_GRANTED", booking.request.order_id, reason)
                 self.bookings.append(booking)

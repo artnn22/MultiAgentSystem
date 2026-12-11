@@ -6,13 +6,18 @@ from itertools import pairwise
 from pathlib import Path
 from statistics import mean
 
-from model import MODES, QUEUE_MODES, SWAP_MESSAGES, Scenario, Simulation
+from model import MODES, PROTECTION_MODES, QUEUE_MODES, SWAP_MESSAGES, Scenario, Simulation
 
 BASE = Path(__file__).parent
 LAB3_SCENARIOS = {
     "lab3-accept": "ЛР3 · Согласие",
     "lab3-refuse": "ЛР3 · Отказ",
     "lab3-unneeded": "ЛР3 · Без обмена",
+}
+LAB4_SCENARIOS = {
+    "lab4-before": "ЛР4 · Отказ до выдачи",
+    "lab4-after": "ЛР4 · Отказ с грузом",
+    "lab4-window": "ЛР4 · Недоступное окно",
 }
 SCENARIOS = {
     "regular": ("Обычный поток", BASE / "scenarios" / "regular.json"),
@@ -22,7 +27,7 @@ SCENARIOS = {
     "intervals": ("Интервалы", BASE / "scenarios" / "intervals.json"),
     "burst": ("Всплеск", BASE / "scenarios" / "burst.json"),
     **{key: (name, BASE / "scenarios" / f"{key}.json")
-       for key, name in LAB3_SCENARIOS.items()},
+       for key, name in (LAB3_SCENARIOS | LAB4_SCENARIOS).items()},
 }
 
 
@@ -116,19 +121,78 @@ def compare_queues():
     return rows, "\n".join(traces)
 
 
+def compare_reliability():
+    rows = []
+    traces = []
+    for key, name in LAB4_SCENARIOS.items():
+        scenario = Scenario.load(SCENARIOS[key][1])
+        for policy in PROTECTION_MODES:
+            sim = Simulation(scenario, protected=policy == "on")
+            violations = set()
+            while not sim.finished:
+                sim.step()
+                assignments = [(c.order.id, c.id) for c in sim.couriers.values() if c.order]
+                if len(assignments) != len(dict(assignments)) or dict(assignments) != sim.dispatcher.assigned:
+                    violations.add("assignment")
+                if any(sim.dispatcher.assigned.get(oid) != cid for oid, cid in sim.cargo.items()):
+                    violations.add("cargo")
+                bookings = {p.current.request.courier_id: p.current.request.order_id
+                            for p in sim.pickups.values() if p.current}
+                serving = {c.id: c.order.id for c in sim.couriers.values()
+                           if c.order and c.state == "Загружается"}
+                if bookings != serving:
+                    violations.add("orphaned_loading")
+
+            data = metrics(sim)
+            fault_tick = scenario.fault.tick
+            order_id = sim.fault_order_id
+            detection = next((m.tick for m in sim.messages if m.kind == "FAULT_DETECTED"), None)
+            delivery = sim.dispatcher.delivered.get(order_id)
+            restart_kind = "LOAD_DONE" if scenario.fault.kind == "window" else "ASSIGN"
+            restart = next((m.tick for m in sim.messages if m.kind == restart_kind
+                            and m.order_id == order_id and m.tick >= fault_tick), None)
+            rows.append({
+                "scenario": key, "protection": policy, "fault_tick": fault_tick,
+                "affected_order": order_id, "delivered": data["delivered"],
+                "on_time": data["on_time"], "unfinished": data["unfinished"],
+                "detection_delay": None if detection is None else detection - fault_tick,
+                "resume_delay": None if restart is None else restart - fault_tick,
+                "delivery_delay_from_fault": None if delivery is None else delivery - fault_tick,
+                "affected_delivery_tick": delivery, "cargo_owner_at_end": sim.cargo.get(order_id),
+                "recovery_required": int(order_id in sim.needs_recovery),
+                "violations": len(violations), "violation_types": "/".join(sorted(violations)),
+            })
+            traces.append(f"{name} · {PROTECTION_MODES[policy]}")
+            for m in sim.messages:
+                if m.kind in {
+                    "ASSIGN", "LOAD_REQUEST", "LOAD_GRANTED", "LOAD_DONE", "DELIVERED",
+                    "FAULT", "FAULT_DETECTED", "ASSIGN_REVOKED", "RECOVERY_REQUIRED",
+                    "WINDOW_RESTORED", "HANDOFF_LOST", "HANDOFF_REJECTED",
+                }:
+                    order_label = f"№{m.order_id}" if m.order_id is not None else "—"
+                    traces.append(f"t={m.tick:2}  {m.kind:<17} {order_label} | "
+                                  f"{m.sender} → {m.receiver}. {m.reason}")
+            traces.append(f"Итог: {data['delivered']} доставлено, {data['unfinished']} не завершено. "
+                          f"Нарушения: {', '.join(sorted(violations)) or 'нет'}.\n")
+    return rows, "\n".join(traces)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Сравнение двух механизмов")
     parser.add_argument("--csv", type=Path)
-    parser.add_argument("--lab3", action="store_true", help="сравнить FIFO и переговоры")
-    parser.add_argument("--trace-log", type=Path, help="путь к журналу прогонов ЛР3")
+    lab = parser.add_mutually_exclusive_group()
+    lab.add_argument("--lab3", action="store_true", help="сравнить FIFO и переговоры")
+    lab.add_argument("--lab4", action="store_true", help="сравнить прогоны со сбоями")
+    parser.add_argument("--trace-log", type=Path, help="путь к журналу прогонов ЛР3 или ЛР4")
     args = parser.parse_args()
-    if args.trace_log and not args.lab3:
-        parser.error("--trace-log требует --lab3")
-    if args.lab3:
-        rows, trace = compare_queues()
-        trace_path = args.trace_log or BASE / "trace-lab3.txt"
+    if args.trace_log and not (args.lab3 or args.lab4):
+        parser.error("--trace-log требует --lab3 или --lab4")
+    if args.lab3 or args.lab4:
+        rows, trace = compare_queues() if args.lab3 else compare_reliability()
+        suffix = "lab3" if args.lab3 else "lab4"
+        trace_path = args.trace_log or BASE / f"trace-{suffix}.txt"
         trace_path.write_text(trace, encoding="utf-8")
-        csv_path = args.csv or BASE / "results-lab3.csv"
+        csv_path = args.csv or BASE / f"results-{suffix}.csv"
     else:
         rows = list(compare())
         csv_path = args.csv or BASE / "results.csv"
@@ -137,7 +201,7 @@ def main():
         writer.writeheader()
         writer.writerows(rows)
     print(csv_path)
-    if args.lab3:
+    if args.lab3 or args.lab4:
         print(trace_path)
 
 

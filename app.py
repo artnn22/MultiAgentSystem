@@ -3,7 +3,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from experiments import SCENARIOS, metrics, run
-from model import MODES, QUEUE_MODES, Scenario, Simulation
+from model import MODES, PROTECTION_MODES, QUEUE_MODES, Scenario, Simulation
 
 COURIER_COLORS = ("#216ac4", "#a34717", "#187955")
 
@@ -57,10 +57,15 @@ class CourierApp:
         queue_config.pack(fill="x", pady=(0, 10), before=self.window_status)
         ttk.Label(queue_config, text="Порядок выдачи").pack(side="left", padx=(0, 8))
         self.queue_choice = ttk.Combobox(queue_config, values=list(QUEUE_MODES.values()),
-                                        state="readonly", width=18)
+                                        state="readonly", width=13)
         self.queue_choice.pack(side="left")
         self.queue_choice.current(0)
-        for choice in (self.scenario_choice, self.mode_choice, self.queue_choice):
+        ttk.Label(queue_config, text="ЛР4").pack(side="left", padx=(12, 6))
+        self.protection_choice = ttk.Combobox(queue_config, values=list(PROTECTION_MODES.values()),
+                                              state="readonly", width=13)
+        self.protection_choice.pack(side="left")
+        self.protection_choice.current(0)
+        for choice in (self.scenario_choice, self.mode_choice, self.queue_choice, self.protection_choice):
             choice.bind("<<ComboboxSelected>>", lambda _: self.reset())
         self.summary = ttk.Label(panel, wraplength=420)
         self.summary.pack(anchor="w", pady=(0, 8))
@@ -92,7 +97,8 @@ class CourierApp:
         name = tuple(SCENARIOS)[self.scenario_choice.current()]
         mode = tuple(MODES)[self.mode_choice.current()]
         queue_mode = tuple(QUEUE_MODES)[self.queue_choice.current()]
-        self.sim = Simulation(Scenario.load(SCENARIOS[name][1]), mode=mode, queue_mode=queue_mode)
+        self.sim = Simulation(Scenario.load(SCENARIOS[name][1]), mode=mode, queue_mode=queue_mode,
+                              protected=self.protection_choice.current() == 1)
         self.logged = 0
         self.logged_activity = 0
         self.logged_tick = -1
@@ -148,6 +154,9 @@ class CourierApp:
             booking = pickup.current
             window = (f"№{booking.request.courier_id} до т. {booking.end}"
                       if booking else "свободно")
+            if pickup.restaurant.id in self.sim.closed_windows:
+                window = "недоступно" + (f", бронь №{booking.request.order_id} удерживается"
+                                          if booking else "")
             queue = ", ".join(str(item.courier_id) for item in pickup.waiting) or "—"
             windows.append(f"{pickup.restaurant.name}: {window} · очередь {queue}")
         if self.sim.rounds:
@@ -183,7 +192,7 @@ class CourierApp:
                    if profile.capacity else "")
         offer = courier.last_offer if courier.last_offer != courier.last_decision else ""
         self.details.configure(text=(
-            f"{economy}{courier.state} · {courier.position}\n{goal}\n"
+            f"{economy}{courier.state}{' · отключён' if courier.offline else ''} · {courier.position}\n{goal}\n"
             f"Маршрут: {path}\n{courier.last_decision}" + (f"\n{offer}" if offer else "")
         ))
         arrived = [o for o in self.sim.scenario.orders if o.arrival <= self.sim.tick]
@@ -316,10 +325,11 @@ def main():
     parser.add_argument("--scenario", choices=SCENARIOS, default="regular")
     parser.add_argument("--mode", choices=MODES, default="dispatch")
     parser.add_argument("--queue", choices=QUEUE_MODES, default="fifo")
+    parser.add_argument("--protection", choices=PROTECTION_MODES, default="off")
     args = parser.parse_args()
     if args.trace:
         sim = run(Simulation(Scenario.load(SCENARIOS[args.scenario][1]),
-                             mode=args.mode, queue_mode=args.queue))
+                             mode=args.mode, queue_mode=args.queue, protected=args.protection == "on"))
         for message in sorted(sim.messages + sim.activity, key=lambda event: event.tick):
             print(format_message(message))
         print(metrics(sim))
@@ -329,6 +339,7 @@ def main():
     app.scenario_choice.current(tuple(SCENARIOS).index(args.scenario))
     app.mode_choice.current(tuple(MODES).index(args.mode))
     app.queue_choice.current(tuple(QUEUE_MODES).index(args.queue))
+    app.protection_choice.current(tuple(PROTECTION_MODES).index(args.protection))
     app.reset()
     root.mainloop()
 

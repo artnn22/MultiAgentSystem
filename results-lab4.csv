@@ -1,0 +1,7 @@
+scenario,protection,fault_tick,affected_order,delivered,on_time,unfinished,detection_delay,resume_delay,delivery_delay_from_fault,affected_delivery_tick,cargo_owner_at_end,recovery_required,violations,violation_types
+lab4-before,off,1,2,2,2,1,,,,,,0,0,
+lab4-before,on,1,2,3,3,0,1,3,9,10,,0,0,
+lab4-after,off,3,1,2,2,1,,,,,1,0,0,
+lab4-after,on,3,1,2,2,1,1,,,,1,1,0,
+lab4-window,off,2,1,2,2,1,,,,,,0,1,orphaned_loading
+lab4-window,on,2,1,3,3,0,0,3,5,7,,0,0,
